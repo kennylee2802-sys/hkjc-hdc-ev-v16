@@ -1,0 +1,230 @@
+import math
+import numpy as np
+from scipy.optimize import minimize
+
+# ==========================================================
+# HKJC HDC EV v16.0 標準運算引擎（B級雙基準乘法 + 一鍵帳本列）
+# ==========================================================
+ALPHA    = 0.70
+RHO      = -0.06
+K_SHRINK = 8.0
+DELTA_B  = 0.12
+FLOOR_B  = -0.03
+MAX_G    = 15
+STAKE    = 200.0
+
+# 2026-12-06 FootyStats 13 聯賽同源雙基準 (有效至 2026-12-20): (μ_H, μ_A, tier)
+MU_DB = {
+    "EPL":           (1.643, 1.320, "TOP5"),
+    "La Liga":       (1.656, 1.357, "TOP5"),
+    "Bundesliga":    (1.903, 1.490, "TOP5"),
+    "Serie A":       (1.673, 1.477, "TOP5"),
+    "Ligue 1":       (1.633, 1.357, "TOP5"),
+    "Championship":  (1.621, 1.331, "VAL8"),
+    "2. Bundesliga": (1.730, 1.432, "VAL8"),
+    "Eredivisie":    (1.794, 1.634, "VAL8"),
+    "Liga Portugal": (1.461, 1.262, "VAL8"),
+    "J1 League":     (1.545, 1.424, "VAL8"),
+    "J2 League":     (1.579, 1.379, "VAL8"),
+    "Segunda":       (1.603, 1.242, "VAL8"),
+    "Serie B":       (1.551, 1.356, "VAL8"),
+}
+
+def dc_matrix(lam_h, lam_a, rho=RHO, max_g=MAX_G):
+    mat = np.zeros((max_g + 1, max_g + 1))
+    ph = [math.exp(-lam_h) * (lam_h ** i) / math.factorial(i) for i in range(max_g + 1)]
+    pa = [math.exp(-lam_a) * (lam_a ** j) / math.factorial(j) for j in range(max_g + 1)]
+    for i in range(max_g + 1):
+        for j in range(max_g + 1):
+            tau = 1.0
+            if i == 0 and j == 0:   tau = 1.0 - lam_h * lam_a * rho
+            elif i == 0 and j == 1: tau = 1.0 + lam_h * rho
+            elif i == 1 and j == 0: tau = 1.0 + lam_a * rho
+            elif i == 1 and j == 1: tau = 1.0 - rho
+            mat[i, j] = ph[i] * pa[j] * tau
+    return mat
+
+def five_states_home(mat, L):
+    gd_probs = {}
+    n = mat.shape[0]
+    for i in range(n):
+        for j in range(n):
+            gd = i - j
+            gd_probs[gd] = gd_probs.get(gd, 0.0) + mat[i, j]
+    ww = wh = p_push = hl = ll = 0.0
+    for gd, prob in gd_probs.items():
+        diff = gd + L
+        if diff >= 0.5 - 1e-9:        ww += prob
+        elif abs(diff - 0.25) < 1e-9: wh += prob
+        elif abs(diff) < 1e-9:        p_push += prob
+        elif abs(diff + 0.25) < 1e-9: hl += prob
+        else:                         ll += prob
+    assert not (wh > 1e-12 and hl > 1e-12), "斷言失敗：同時出現 WH 與 HL"
+    assert abs((ww + wh + p_push + hl + ll) - 1.0) <= 0.001, "斷言失敗：五態和偏離 1"
+    if abs(L - 0.25) < 1e-9:  assert abs(wh - gd_probs.get(0, 0.0)) < 1e-9
+    if abs(L + 0.25) < 1e-9:  assert abs(hl - gd_probs.get(0, 0.0)) < 1e-9
+    if abs(L - round(L)) < 1e-9: assert abs(p_push - gd_probs.get(int(round(-L)), 0.0)) < 1e-9
+    return {"WW": ww, "WH": wh, "P": p_push, "HL": hl, "LL": ll}, gd_probs
+
+def mirror_away(st_h):
+    return {"WW": st_h["LL"], "WH": st_h["HL"], "P": st_h["P"], "HL": st_h["WH"], "LL": st_h["WW"]}
+
+def calc_ev(st, odds):
+    p_cov = st["WW"] + 0.5 * st["WH"]
+    loss  = 0.5 * st["HL"] + st["LL"]
+    ev1   = p_cov * (odds - 1.0) - loss
+    o_fair = (1.0 + loss / p_cov) if p_cov > 0 else None
+    p_eff  = (1.0 / o_fair) if o_fair else None
+    return p_cov, ev1, o_fair, p_eff
+
+def calc_strict_omin(pts_states, ev_min, mean_min, floor_lim):
+    ps = [s["WW"] + 0.5 * s["WH"] for s in pts_states]
+    ls = [0.5 * s["HL"] + s["LL"] for s in pts_states]
+    o_ev    = 1.0 + (ev_min + ls[0]) / ps[0]
+    o_mean  = 1.0 + (mean_min + float(np.mean(ls))) / float(np.mean(ps))
+    o_floor = max(1.0 + (floor_lim + l) / p for p, l in zip(ps, ls))
+    o_pos4  = sorted(1.0 + l / p for p, l in zip(ps, ls))[3]
+    return o_ev, max(o_ev, o_mean, o_floor, o_pos4)
+
+def solve_market_2d(hilo_line, o_over, o_under, had_odds):
+    v_hl = 1.0 / o_over + 1.0 / o_under
+    p_over_t = (1.0 / o_over) / v_hl
+    oh, od, oa = had_odds
+    v_had = 1.0 / oh + 1.0 / od + 1.0 / oa
+    ph_t, pd_t, pa_t = (1.0 / oh) / v_had, (1.0 / od) / v_had, (1.0 / oa) / v_had
+
+    def obj(x):
+        lh, la = x[0], x[1]
+        if lh <= 0.08 or la <= 0.08 or lh > 6.5 or la > 6.5:
+            return 1e6
+        mat = dc_matrix(lh, la, RHO, MAX_G)
+        n = mat.shape[0]
+        ph = pd = pa = ww = wh = hl = ll = 0.0
+        for i in range(n):
+            for j in range(n):
+                pr = mat[i, j]
+                if i > j: ph += pr
+                elif i == j: pd += pr
+                else: pa += pr
+                diff = (i + j) - hilo_line
+                if diff >= 0.5 - 1e-9:        ww += pr
+                elif abs(diff - 0.25) < 1e-9: wh += pr
+                elif abs(diff + 0.25) < 1e-9: hl += pr
+                elif diff <= -0.5 + 1e-9:     ll += pr
+        denom = ww + 0.5 * wh + 0.5 * hl + ll
+        p_ov = (ww + 0.5 * wh) / denom if denom > 0 else 0.0
+        return 2.0 * (p_ov - p_over_t)**2 + (ph - ph_t)**2 + (pd - pd_t)**2 + (pa - pa_t)**2
+
+    res = minimize(obj, [1.5, 1.2], method="Nelder-Mead", options={"xatol": 1e-6, "fatol": 1e-10, "maxiter": 2000})
+    lh_m, la_m = float(res.x[0]), float(res.x[1])
+    return lh_m, la_m, lh_m + la_m, lh_m - la_m, math.sqrt(res.fun)
+
+def eval_v16(m):
+    if m["league"] not in MU_DB:
+        print(f"【C級禁投鎖】{m['id']} {m['home']} vs {m['away']} ({m['league']}) 不在 13 聯賽表內，僅作觀察不計實戰注單。")
+        return
+    mu_h, mu_a, tier = MU_DB[m["league"]]
+    mu_all   = (mu_h + mu_a) / 2.0
+    ev_min   = 0.045 if tier == "TOP5" else 0.035
+    mean_min = ev_min - 0.010
+
+    L_h, L_a = m["L_home"], -m["L_home"]
+    Oh, Oa   = m["Oh"], m["Oa"]
+    assert abs(L_h + L_a) < 1e-9 and abs(L_h * 4 - round(L_h * 4)) < 1e-9
+    V_hdc = 1.0 / Oh + 1.0 / Oa
+    assert 0.02 <= (V_hdc - 1.0) <= 0.10, f"硬停止：抽水 {(V_hdc-1)*100:.2f}% 超出 [2%, 10%]"
+    pmkt_h, pmkt_a = (1.0 / Oh) / V_hdc, (1.0 / Oa) / V_hdc
+
+    xh, xah, gfh, gah, xa, xaa, gfa, gaa = m["split"]
+    nh, na = m["n_split"]
+    wh, wa = nh / (nh + K_SHRINK), na / (na + K_SHRINK)
+    Ah_s = wh * (ALPHA * xh  + (1 - ALPHA) * gfh) + (1 - wh) * mu_h
+    Da_s = wa * (ALPHA * xaa + (1 - ALPHA) * gaa) + (1 - wa) * mu_h
+    Aa_s = wa * (ALPHA * xa  + (1 - ALPHA) * gfa) + (1 - wa) * mu_a
+    Dh_s = wh * (ALPHA * xah + (1 - ALPHA) * gah) + (1 - wh) * mu_a
+    lam_h, lam_a = Ah_s * Da_s / mu_h, Aa_s * Dh_s / mu_a
+    mu_mod, gd_mod = lam_h + lam_a, lam_h - lam_a
+
+    fxh, fxah, fgfh, fgah, fxa, fxaa, fgfa, fgaa = m["full"]
+    fnh, fna = m["n_full"]
+    fwh, fwa = fnh / (fnh + K_SHRINK), fna / (fna + K_SHRINK)
+    fAh_s = fwh * (ALPHA * fxh  + (1 - ALPHA) * fgfh) + (1 - fwh) * mu_all
+    fDh_s = fwh * (ALPHA * fxah + (1 - ALPHA) * fgah) + (1 - fwh) * mu_all
+    fAa_s = fwa * (ALPHA * fxa  + (1 - ALPHA) * fgfa) + (1 - fwa) * mu_all
+    fDa_s = fwa * (ALPHA * fxaa + (1 - ALPHA) * fgaa) + (1 - fwa) * mu_all
+    flam_h = (fAh_s * fDa_s / (mu_all ** 2)) * mu_h
+    flam_a = (fAa_s * fDh_s / (mu_all ** 2)) * mu_a
+    fst_h, _ = five_states_home(dc_matrix(flam_h, flam_a), L_h)
+    fev_h, fev_a = calc_ev(fst_h, Oh)[1], calc_ev(mirror_away(fst_h), Oa)[1]
+
+    _, _, mu_mkt, gd_mkt, fit_err = solve_market_2d(m["hilo"], m["o_over"], m["o_under"], m["had"])
+    mu_diff, gd_diff = abs(mu_mod - mu_mkt), abs(gd_mod - gd_mkt)
+
+    mat = dc_matrix(lam_h, lam_a)
+    assert abs(mat.sum() - 1.0) <= 0.001
+    st_h, gd_probs = five_states_home(mat, L_h)
+    st_a = mirror_away(st_h)
+    K = math.ceil(abs(L_h) - 0.5)
+    core_gd = 0 if K == 0 else int(math.copysign(K, -L_h))
+
+    pts = [(lam_h, lam_a), (lam_h+DELTA_B/2, lam_a-DELTA_B/2), (lam_h-DELTA_B/2, lam_a+DELTA_B/2),
+           (lam_h+DELTA_B/2, lam_a+DELTA_B/2), (lam_h-DELTA_B/2, lam_a-DELTA_B/2)]
+    pts_h = [five_states_home(dc_matrix(max(0.05, lh), max(0.05, la)), L_h)[0] for lh, la in pts]
+    pts_a = [mirror_away(s) for s in pts_h]
+
+    print("=" * 84)
+    print(f"【v16.0 B級】{m['id']} {m['home']} vs {m['away']} ({m['league']} | {tier} | 抽水={(V_hdc-1)*100:.2f}%)")
+    print(f"雙基準: μH={mu_h:.3f}, μA={mu_a:.3f} | 收縮: wH={wh:.2f}({nh}場), wA={wa:.2f}({na}場) | ρ={RHO}, α={ALPHA}, MAX_G={MAX_G}")
+    print(f"分窗模型: λH={lam_h:.3f}, λA={lam_a:.3f} | μ={mu_mod:.3f}, GD={gd_mod:+.3f} (全季校準 GD={flam_h-flam_a:+.3f})")
+    print(f"2D市場錨([{m['hilo']}] {m['o_over']}/{m['o_under']}): μ_mkt={mu_mkt:.3f} (差={mu_diff:.3f}<=0.50) | GD_mkt={gd_mkt:+.3f} (差={gd_diff:.3f}<=0.30) | 殘差={fit_err:.4f}")
+    print(f"比分分佈 GD(-2/-1/0/+1/+2): {[round(float(gd_probs.get(k,0)), 4) for k in [-2,-1,0,1,2]]} | K={K} (一球密度={gd_probs.get(core_gd,0)*100:.2f}%)")
+
+    for side, s_tag, L_s, O_s, st, pts_s, pmkt, fev in [
+        ("主隊", "主", L_h, Oh, st_h, pts_h, pmkt_h, fev_h),
+        ("客隊", "客", L_a, Oa, st_a, pts_a, pmkt_a, fev_a),
+    ]:
+        p_c, ev1, ofair, peff = calc_ev(st, O_s)
+        evs = [calc_ev(s, O_s)[1] for s in pts_s]
+        o_ev, om_str = calc_strict_omin(pts_s, ev_min, mean_min, FLOOR_B)
+        edge = peff - pmkt
+        reasons = []
+        if nh < 6 or na < 6: reasons.append("分窗<6場")
+        if mu_diff > 0.50:   reasons.append(f"μ差超限({mu_diff:.2f})")
+        if gd_diff > 0.30:   reasons.append(f"GD差超限({gd_diff:.2f})")
+        if ev1 <= ev_min:    reasons.append(f"EV<={ev_min*100:.1f}%")
+        if ev1 > 0.12:       reasons.append("EV>12%異常攔截")
+        if edge > 0.10:      reasons.append(f"勝率差>10%({edge*100:+.1f}%)")
+        if sum(e > 0 for e in evs) < 4: reasons.append("正點<4")
+        if np.mean(evs) <= mean_min:    reasons.append(f"五點均<={mean_min*100:.1f}%")
+        if min(evs) < FLOOR_B:          reasons.append("下限<-3%")
+        if fev < 0.0:        reasons.append(f"全季反向({fev*100:+.2f}%)")
+        ok = (len(reasons) == 0)
+        print("-" * 84)
+        print(f"{side} [{L_s:+.2f}] @ {O_s:.2f} | p={p_c:.4f} | p_eff={peff:.4f} vs p_mkt={pmkt:.4f} (差={edge*100:+.2f}%) | O_fair={ofair:.3f} (底線={om_str:.3f})")
+        print(f"   中位EV={ev1*100:+.2f}% | 五點=[{evs[0]*100:+.2f}%, {evs[1]*100:+.2f}%, {evs[2]*100:+.2f}%, {evs[3]*100:+.2f}%, {evs[4]*100:+.2f}%] | 平均={np.mean(evs)*100:+.2f}% | 全季={fev*100:+.2f}%")
+        print(f"   判定: {'通過' if ok else '不通過'} {'[' + ', '.join(reasons) + ']' if reasons else ''}")
+
+MATCHES = [
+    # 在此填入賽事資料，格式範例：
+    # {
+    #     "id": "FB0000",
+    #     "home": "主隊名稱",
+    #     "away": "客隊名稱",
+    #     "league": "Liga Portugal",
+    #     "L_home": -0.75,
+    #     "Oh": 1.90,
+    #     "Oa": 1.90,
+    #     "hilo": 2.5,
+    #     "o_over": 1.90,
+    #     "o_under": 1.90,
+    #     "had": (2.00, 3.30, 3.50),
+    #     "n_split": (6, 6),
+    #     "split": (1.20, 1.30, 7/6, 8/6, 0.90, 1.50, 5/6, 9/6),
+    #     "n_full": (12, 12),
+    #     "full": (1.25, 1.35, 15/12, 16/12, 1.00, 1.60, 12/12, 18/12),
+    # }
+]
+
+if __name__ == "__main__":
+    for m in MATCHES:
+        eval_v16(m)
